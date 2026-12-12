@@ -408,7 +408,6 @@ class MyAlgorithm(Algorithm):
 
                 is_left = False
                 is_right = False
-                ratio = float(self.config.get("ratio", 3.2))
                 lines = []
                 for idx, mask in enumerate(segs):
                     mask_np = mask.astype(np.uint8) * 255
@@ -432,41 +431,120 @@ class MyAlgorithm(Algorithm):
                     self.logger.warning("未能检测到足够的轨道线")
                     return {"has_alert": False, "frame": None}
 
+                if filtered_lines[0][0] > filtered_lines[1][0]:
+                    filtered_lines[0], filtered_lines[1] = (
+                        filtered_lines[1],
+                        filtered_lines[0],
+                    )
+
+                x11, x12, _ = filtered_lines[0]
+                x21, x22, _ = filtered_lines[1]
+                left_line = line_from_points(
+                    (x11, y_draw_1),
+                    (x12, y_draw_2),
+                )
+                right_line = line_from_points(
+                    (x21, y_draw_1),
+                    (x22, y_draw_2),
+                )
+                if left_line is None or right_line is None:
+                    self.logger.warning("轨道线长度不足，无法构造水平截面")
+                    return {"has_alert": False, "frame": None}
+
                 vanishing_point = compute_intersection(filtered_lines)
                 if vanishing_point is None:
                     self.logger.warning("无法计算消失点")
                     return {"has_alert": False, "frame": None}
 
-                x11, x12, line1_data = filtered_lines[0]
-                x21, x22, line2_data = filtered_lines[1]
+                gauge_mm = float(self.config.get("gauge_mm", 1435.0))
+                safety_mm = float(self.config.get("safety_mm", 1500.0))
+                if gauge_mm <= 0 or safety_mm < 0:
+                    self.logger.warning("gauge_mm 必须大于 0，safety_mm 不能小于 0")
+                    return {"has_alert": False, "frame": None}
+
+                cross_section_side = str(
+                    self.config.get("cross_section_line", "left")
+                ).lower()
+                boundary = build_boundary_from_line_endpoint(
+                    left_line,
+                    right_line,
+                    gauge_mm=gauge_mm,
+                    safety_mm=safety_mm,
+                    cross_section_side=cross_section_side,
+                )
+                if boundary is None:
+                    self.logger.warning("水平截面构造失败，两条线可能接近平行")
+                    return {"has_alert": False, "frame": None}
+
+                boundary_offset_px = float(
+                    self.config.get("blue_line_offset", 50.0)
+                )
+                if not np.isfinite(boundary_offset_px):
+                    self.logger.warning("侵限线平移量必须是有限数值")
+                    return {"has_alert": False, "frame": None}
+
+                # 原逻辑使用两条轨道右侧的外边界，并保留消失点向上的竖直段。
+                boundary_polyline = build_boundary_polyline(
+                    vanishing_point,
+                    boundary["boundary_right"],
+                    top_y=0,
+                    bottom_y=height - 1,
+                    dx=boundary_offset_px,
+                )
+                if boundary_polyline is None:
+                    self.logger.warning("无法构造两段相连的侵限线")
+                    return {"has_alert": False, "frame": None}
+
+                self.logger.info(
+                    "水平轨距 {:.2f}px, 动态尺度 {:.3f}mm/px, "
+                    "安全距离 {:.2f}px, 内外偏移 {:.2f}/{:.2f}px, "
+                    "侵限线平移 {:.2f}px".format(
+                        boundary["gauge_px"],
+                        boundary["mm_per_pixel"],
+                        boundary["clearance_px"],
+                        boundary["left_offset_px"],
+                        boundary["right_offset_px"],
+                        boundary_offset_px,
+                    )
+                )
 
                 cv2.circle(img, (int(round(x11)), int(round(y_draw_1))), 6, (0, 255, 0), cv2.FILLED)
                 cv2.circle(img, (int(round(x12)), int(round(y_draw_2))), 6, (0, 255, 0), cv2.FILLED)
                 cv2.circle(img, (int(round(x21)), int(round(y_draw_1))), 6, (0, 255, 0), cv2.FILLED)
                 cv2.circle(img, (int(round(x22)), int(round(y_draw_2))), 6, (0, 255, 0), cv2.FILLED)
 
-                y_bottom = height - 1
-                x01 = x11 + (x11 - x21) * ratio
-                x02 = x12 + (x12 - x22) * ratio
-                x_bottom = int(round(x01 + (y_bottom - y_draw_1) * (x02 - x01) / (y_draw_2 - y_draw_1)))
-
-                # 蓝线右移偏移量（像素），可通过 config 的 blue_line_offset 调整
-                blue_line_offset = int(self.config.get("blue_line_offset", 50))
-                shifted_bottom = (x_bottom + 250, y_bottom + 100)
-                shifted_vp = (vanishing_point[0] + 250, vanishing_point[1] + 100)
-
-                cv2.circle(img, (int(round(x01)), int(round(y_draw_1))), 6, (0, 0, 255), cv2.FILLED)
-                cv2.circle(img, (int(round(x02)), int(round(y_draw_2))), 6, (0, 0, 255), cv2.FILLED)
                 cv2.circle(img, vanishing_point, 6, (0, 0, 255), cv2.FILLED)
-                # 原蓝线（不删除，仅注释）
-                # cv2.line(img, (x_bottom, y_bottom), vanishing_point, (255, 0, 0), 3)
-                # cv2.line(img, (vanishing_point[0], 0), vanishing_point, (255, 0, 0), 3)
-                # 蓝线整体向右偏移 blue_line_offset 像素
-                cv2.line(img, shifted_bottom, shifted_vp, (255, 0, 0), 3)
-                cv2.line(img, (shifted_vp[0], 0), shifted_vp, (255, 0, 0), 3)
+                cv2.circle(
+                    img,
+                    (
+                        int(round(boundary["center_c"][0])),
+                        int(round(boundary["center_c"][1])),
+                    ),
+                    7,
+                    (0, 0, 255),
+                    cv2.FILLED,
+                )
+                for key in ("point_left", "point_right"):
+                    point = boundary[key]
+                    cv2.circle(
+                        img,
+                        (int(round(point[0])), int(round(point[1]))),
+                        5,
+                        (0, 255, 255),
+                        cv2.FILLED,
+                    )
 
                 cv2.line(img, (int(round(x11)), int(round(y_draw_1))), vanishing_point, (0, 255, 0), 3)
                 cv2.line(img, (int(round(x21)), int(round(y_draw_1))), vanishing_point, (0, 255, 0), 3)
+                for segment in boundary_polyline["segments"]:
+                    cv2.line(
+                        img,
+                        segment[0],
+                        segment[1],
+                        (255, 0, 0),
+                        3,
+                    )
+                boundary_segments = boundary_polyline["segments"]
 
                 cnt = 0
                 for box, cls, score in zip(boxes, classes, scores):
@@ -474,13 +552,15 @@ class MyAlgorithm(Algorithm):
                     conf = score
                     cls_id = int(cls)
                     rect = (x1, y1, x2, y2)
-                    # 原检测范围（不删除，仅注释）
-                    # flag1 = segment_intersects_rect((x_bottom, y_bottom), vanishing_point, rect=rect)
-                    # flag2 = segment_intersects_rect((vanishing_point[0], 0), vanishing_point, rect=rect)
-                    # 检测范围跟随蓝线右移
-                    flag1 = segment_intersects_rect(shifted_bottom, shifted_vp, rect=rect)
-                    flag2 = segment_intersects_rect((shifted_vp[0], 0), shifted_vp, rect=rect)
-                    if flag1 or flag2:
+                    hit_boundary = any(
+                        segment_intersects_rect(
+                            segment[0],
+                            segment[1],
+                            rect=rect,
+                        )
+                        for segment in boundary_segments
+                    )
+                    if hit_boundary:
                         cnt += 1
                         cv2.rectangle(img, (int(x1), int(y1)), (int(x2), int(y2)), (255, 0, 0), 3)
                         if cls_id < len(self.class_names2):
@@ -559,6 +639,156 @@ def compute_intersection(selected_lines):
     y = (a1 * c2 - a2 * c1) / det
 
     return (int(round(x)), int(round(y)))
+
+
+def line_from_points(p0, p1):
+    """由两点构造单位法向直线方程 a*x + b*y + c = 0。"""
+    dx = float(p1[0]) - float(p0[0])
+    dy = float(p1[1]) - float(p0[1])
+    length = float(np.hypot(dx, dy))
+    if length < 1e-6:
+        return None
+
+    a = -dy / length
+    b = dx / length
+    c = -(a * float(p0[0]) + b * float(p0[1]))
+    return {
+        "p0": (float(p0[0]), float(p0[1])),
+        "p1": (float(p1[0]), float(p1[1])),
+        "direction": (dx / length, dy / length),
+        "a": a,
+        "b": b,
+        "c": c,
+    }
+
+
+def line_lower_endpoint(line):
+    """返回图像坐标系中 y 更大的端点，即轨道线在画面中的下端点。"""
+    if line["p0"][1] >= line["p1"][1]:
+        return line["p0"]
+    return line["p1"]
+
+
+def line_x_at_y(line, y):
+    """求直线 a*x + b*y + c = 0 与水平线 y = const 的交点横坐标。"""
+    if abs(line["a"]) < 1e-8:
+        return None
+    return -(line["b"] * float(y) + line["c"]) / line["a"]
+
+
+def build_boundary_from_line_endpoint(
+    left_line,
+    right_line,
+    gauge_mm=1435.0,
+    safety_mm=1500.0,
+    cross_section_side="left",
+):
+    """以一条轨道线的下端点为 C，用水平轨距构造左右侵限边界。"""
+    if cross_section_side == "right":
+        center_c = line_lower_endpoint(right_line)
+    else:
+        center_c = line_lower_endpoint(left_line)
+
+    section_y = float(center_c[1])
+    x_left = line_x_at_y(left_line, section_y)
+    x_right = line_x_at_y(right_line, section_y)
+    if x_left is None or x_right is None:
+        return None
+
+    if x_right < x_left:
+        x_left, x_right = x_right, x_left
+
+    gauge_px = float(x_right - x_left)
+    if not np.isfinite(gauge_px) or gauge_px < 1e-6:
+        return None
+
+    mm_per_pixel = float(gauge_mm) / gauge_px
+    if not np.isfinite(mm_per_pixel) or mm_per_pixel <= 0:
+        return None
+    clearance_px = float(safety_mm) / mm_per_pixel
+
+    point_left = (float(x_left), section_y)
+    point_right = (float(x_right), section_y)
+    boundary_left = (
+        point_left[0] - clearance_px,
+        point_left[1],
+    )
+    boundary_right = (
+        point_right[0] + clearance_px,
+        point_right[1],
+    )
+    left_offset_px = abs(boundary_left[0] - point_left[0])
+    right_offset_px = abs(boundary_right[0] - point_right[0])
+
+    return {
+        "center_c": center_c,
+        "point_left": point_left,
+        "point_right": point_right,
+        "boundary_left": boundary_left,
+        "boundary_right": boundary_right,
+        "center_track": (
+            0.5 * (point_left[0] + point_right[0]),
+            0.5 * (point_left[1] + point_right[1]),
+        ),
+        "gauge_px": gauge_px,
+        "gauge_axis": "horizontal",
+        "mm_per_pixel": mm_per_pixel,
+        "clearance_px": clearance_px,
+        "left_offset_px": left_offset_px,
+        "right_offset_px": right_offset_px,
+    }
+
+
+def build_boundary_polyline(
+    vanishing_point,
+    endpoint,
+    top_y=0,
+    bottom_y=None,
+    dx=0.0,
+    dy=0.0,
+):
+    """构造折线：斜段延长到画面底部，再与上沿竖段共享折点。"""
+    joint = (
+        int(round(float(vanishing_point[0]) + float(dx))),
+        int(round(float(vanishing_point[1]) + float(dy))),
+    )
+    boundary_endpoint = (
+        int(round(float(endpoint[0]) + float(dx))),
+        int(round(float(endpoint[1]) + float(dy))),
+    )
+    top_endpoint = (
+        joint[0],
+        int(round(float(top_y))),
+    )
+    if bottom_y is None:
+        bottom_endpoint = boundary_endpoint
+    else:
+        slope_dx = boundary_endpoint[0] - joint[0]
+        slope_dy = boundary_endpoint[1] - joint[1]
+        if abs(slope_dy) < 1e-6:
+            return None
+        scale = (float(bottom_y) - joint[1]) / slope_dy
+        bottom_endpoint = (
+            int(round(joint[0] + scale * slope_dx)),
+            int(round(float(bottom_y))),
+        )
+
+    if (
+        bottom_endpoint == joint
+        or boundary_endpoint == joint
+        or top_endpoint == joint
+    ):
+        return None
+    return {
+        "joint": joint,
+        "boundary_endpoint": boundary_endpoint,
+        "bottom_endpoint": bottom_endpoint,
+        "top_endpoint": top_endpoint,
+        "segments": [
+            (bottom_endpoint, joint),
+            (top_endpoint, joint),
+        ],
+    }
 
 
 def get_lines(mask):
@@ -758,8 +988,36 @@ def main():
     parser.add_argument("--conf1", type=float, default=0.65, help="分割置信度阈值")
     parser.add_argument("--conf2", type=float, default=0.70, help="检测置信度阈值")
     parser.add_argument("--iou", type=float, default=0.45, help="NMS IOU 阈值")
-    parser.add_argument("--ratio", type=float, default=2.2, help="轨道延伸比例")
-    parser.add_argument("--offset", type=int, default=0, help="蓝线向右偏移像素数")
+    parser.add_argument(
+        "--gauge-mm",
+        type=float,
+        default=1435.0,
+        help="标准轨距，单位毫米",
+    )
+    parser.add_argument(
+        "--safety-mm",
+        type=float,
+        default=3157.0,
+        help="轨道外侧安全距离，单位毫米",
+    )
+    parser.add_argument(
+        "--cross-section-line",
+        choices=("left", "right"),
+        default="left",
+        help="截面中心 C 取哪条轨道线的下端点",
+    )
+    parser.add_argument(
+        "--ratio",
+        type=float,
+        default=2.2,
+        help="已弃用，仅为兼容旧命令保留",
+    )
+    parser.add_argument(
+        "--offset",
+        type=int,
+        default=50,
+        help="右侧侵限线水平平移像素数，正值右移，负值左移",
+    )
     parser.add_argument("--device", type=int, default=0, help="GPU 设备号，-1 表示 CPU")
     parser.add_argument("--half", action="store_true", help="使用 FP16 推理")
     parser.add_argument("--benchmark", type=int, default=10, help="重复推理次数")
@@ -813,7 +1071,13 @@ def main():
             device=device,
             classes1=["rail"],
             classes2=["equipment"],
-            config={"ratio": args.ratio, "blue_line_offset": args.offset},
+            config={
+                "gauge_mm": args.gauge_mm,
+                "safety_mm": args.safety_mm,
+                "cross_section_line": args.cross_section_line,
+                "ratio": args.ratio,
+                "blue_line_offset": args.offset,
+            },
             half=args.half,
         )
 
