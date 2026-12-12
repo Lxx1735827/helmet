@@ -1,0 +1,11 @@
+# Model weights and exported models
+weights/*.pt
+weights/*.onnx
+weights/*.rknn
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Video files
+*.mp4

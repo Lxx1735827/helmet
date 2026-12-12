@@ -1,0 +1,10 @@
+path: E:\Python\dataset\HelmetDataset-YOLO
+train: images\train
+val: images\val
+test:
+
+names:
+  0: motor
+  1: no helmet
+  2: number
+  3: with helmet
